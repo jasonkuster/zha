@@ -7,8 +7,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, call, patch, sentinel
+from unittest.mock import AsyncMock, PropertyMock, call, patch, sentinel
 
 import pytest
 from zigpy.profiles import zha
@@ -32,7 +33,14 @@ from tests.common import (
 from zha.application import Platform
 from zha.application.gateway import Gateway
 from zha.application.platforms import GroupEntity, PlatformEntity
-from zha.application.platforms.light.const import FLASH_EFFECTS, ColorMode, FlashMode
+from zha.application.platforms.light import LightGroup
+from zha.application.platforms.light.const import (
+    EFFECT_COLORLOOP,
+    FLASH_EFFECTS,
+    ColorMode,
+    FlashMode,
+)
+from zha.exceptions import ZHAException
 from zha.zigbee.device import Device
 from zha.zigbee.group import Group, GroupMemberReference
 
@@ -2673,3 +2681,134 @@ async def test_group_member_added_during_transition_counts_after_it(
     assert bool(get_entity(device_light_2, platform=Platform.LIGHT).state.on) is False
     assert bool(device_3_light_entity.state.on) is True
     assert bool(entity.state.on) is True
+
+
+@pytest.mark.parametrize(
+    "second_member", ["compatible", "no_cluster", "unknown", "rejected"]
+)
+async def test_group_effect_transport(zha_gateway: Gateway, second_member: str) -> None:
+    """Multicast only with known receivers and refresh the responding lights."""
+    device1 = await device_light_1_mock(zha_gateway)
+    device2 = await device_light_2_mock(zha_gateway)
+    group = await zha_gateway.async_create_zigpy_group(
+        "Effect group",
+        [
+            GroupMemberReference(ieee=device.ieee, endpoint_id=1)
+            for device in (device1, device2)
+        ],
+    )
+    await zha_gateway.async_block_till_done()
+    group_light = get_group_entity(group, platform=Platform.LIGHT)
+    assert isinstance(group_light, LightGroup)
+    light1 = get_entity(device1, platform=Platform.LIGHT)
+    light2 = get_entity(device2, platform=Platform.LIGHT)
+    cluster1 = device1.device.endpoints[1].level
+    cluster2 = device2.device.endpoints[1].level
+    cmd = general.LevelControl.ServerCommandDefs.move_to_level.id
+    payload = {"level": 70, "transition_time": 1}
+
+    async def refresh():
+        assert not group_light._command_lock.locked()
+
+    async def send_multicast(**kwargs):
+        if second_member == "compatible":
+            stop_loop.assert_awaited_once()
+
+    with (
+        patch.object(
+            light1,
+            "group_effect_command",
+            return_value=SimpleNamespace(
+                cluster=cluster1, command_id=cmd, payload=payload
+            ),
+        ),
+        patch.object(
+            light2,
+            "group_effect_command",
+            return_value=(
+                SimpleNamespace(cluster=cluster2, command_id=cmd, payload=payload)
+                if second_member == "compatible"
+                else None
+            ),
+        ),
+        patch.object(light1, "async_update", side_effect=refresh) as refresh1,
+        patch.object(light2, "async_update", side_effect=refresh) as refresh2,
+        patch.object(cluster1, "command", new_callable=AsyncMock) as unicast,
+        patch.object(
+            group.endpoint, "request", new=AsyncMock(side_effect=send_multicast)
+        ) as multicast,
+        patch.object(
+            device1.device.endpoints[1].light_color,
+            "color_loop_set",
+            new=AsyncMock(return_value=[0, zcl_f.Status.SUCCESS]),
+        ) as stop_loop,
+    ):
+        if second_member == "no_cluster":
+            del device2.device.endpoints[1].in_clusters[cluster2.cluster_id]
+
+        if second_member == "compatible":
+            light1._effect = EFFECT_COLORLOOP
+
+        unicast.return_value = [
+            cmd,
+            zcl_f.Status.INVALID_FIELD
+            if second_member == "rejected"
+            else zcl_f.Status.SUCCESS,
+        ]
+        if second_member == "rejected":
+            with pytest.raises(ZHAException, match="INVALID_FIELD"):
+                await group_light.async_turn_on(effect="vendor_effect")
+        else:
+            await group_light.async_turn_on(effect="vendor_effect")
+        await zha_gateway.async_block_till_done()
+
+    if second_member in ("compatible", "no_cluster"):
+        multicast.assert_awaited_once()
+        frame = multicast.await_args.kwargs["data"]
+        header, data = zcl_f.ZCLHeader.deserialize(frame)
+        assert header.command_id == cmd
+        assert header.frame_control.disable_default_response
+        assert data == bytes.fromhex("460100")
+        unicast.assert_not_awaited()
+    else:
+        multicast.assert_not_awaited()
+        unicast.assert_awaited_once_with(cmd, **payload)
+
+    refresh1.assert_awaited_once()
+    refresh2.assert_awaited_once()
+
+    if second_member == "compatible":
+        assert (
+            stop_loop.await_args.kwargs["action"]
+            == lighting.Color.ColorLoopAction.Deactivate
+        )
+    else:
+        stop_loop.assert_not_awaited()
+
+
+async def test_group_effect_list(zha_gateway: Gateway) -> None:
+    """Offer a vendor effect only when a member can dispatch it to the group."""
+    device1 = await device_light_1_mock(zha_gateway)
+    device2 = await device_light_2_mock(zha_gateway)
+    group = await zha_gateway.async_create_zigpy_group(
+        "Effect group",
+        [
+            GroupMemberReference(ieee=device.ieee, endpoint_id=1)
+            for device in (device1, device2)
+        ],
+    )
+    await zha_gateway.async_block_till_done()
+    group_light = get_group_entity(group, platform=Platform.LIGHT)
+    assert isinstance(group_light, LightGroup)
+    light = get_entity(device1, platform=Platform.LIGHT)
+    light._effect_list = ["off", EFFECT_COLORLOOP, "vendor_effect", "preset"]
+    with patch.object(
+        type(light),
+        "group_effects",
+        new_callable=PropertyMock,
+        return_value=("vendor_effect",),
+    ):
+        group_light.update()
+        assert group_light.effect_list == [EFFECT_COLORLOOP, "off", "vendor_effect"]
+        with pytest.raises(ZHAException, match="Unsupported group effect: preset"):
+            await group_light.async_turn_on(effect="preset")

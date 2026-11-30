@@ -7,17 +7,19 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import asyncio
 from collections import Counter
+from collections.abc import Collection, Mapping
 import contextlib
 import dataclasses
 import itertools
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from zigpy.zcl import (
     AttributeReadEvent,
     AttributeReportedEvent,
     AttributeUpdatedEvent,
     AttributeWrittenEvent,
+    Cluster,
     ReportingConfig,
 )
 from zigpy.zcl.clusters.general import Identify, LevelControl, OnOff
@@ -55,6 +57,7 @@ from zha.application.platforms.light.const import (
     ATTR_MIN_MIREDS,
     ATTR_SUPPORTED_COLOR_MODES,
     ATTR_SUPPORTED_FEATURES,
+    ATTR_TRANSITION,
     ATTR_XY_COLOR,
     DEFAULT_EXTRA_TRANSITION_DELAY_LONG,
     DEFAULT_EXTRA_TRANSITION_DELAY_SHORT,
@@ -76,6 +79,7 @@ from zha.application.platforms.light.helpers import (
 )
 from zha.debounce import Debouncer
 from zha.decorators import periodic
+from zha.exceptions import ZHAException
 
 if TYPE_CHECKING:
     from zha.application.gateway import Gateway
@@ -84,6 +88,25 @@ if TYPE_CHECKING:
     from zha.zigbee.group import Group
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class GroupEffectCommand(Protocol):
+    """A server command that supports multicast and a unicast default response."""
+
+    @property
+    def cluster(self) -> Cluster:
+        """Return the member's bound server cluster."""
+        ...
+
+    @property
+    def command_id(self) -> int:
+        """Return the cluster's command ID."""
+        ...
+
+    @property
+    def payload(self) -> Mapping[str, Any]:
+        """Return command keyword arguments, including manufacturer if required."""
+        ...
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -372,6 +395,17 @@ class BaseSharedLight(BaseLight):
             light_options.enable_light_transitioning_flag
         )
 
+    async def _async_stop_color_loop(self) -> Any:
+        """Send the standard Zigbee color-loop deactivation command."""
+        assert self._color_cluster is not None
+        return await self._color_cluster.color_loop_set(
+            update_flags=Color.ColorLoopUpdateFlags.Action,
+            action=Color.ColorLoopAction.Deactivate,
+            direction=Color.ColorLoopDirection.Decrement,
+            time=0,
+            start_hue=0,
+        )
+
     async def async_turn_on(
         self,
         *,
@@ -655,13 +689,7 @@ class BaseSharedLight(BaseLight):
                 t_log["color_loop_set"] = result
                 self._effect = EFFECT_COLORLOOP
             elif self._effect == EFFECT_COLORLOOP and effect != EFFECT_COLORLOOP:
-                result = await self._color_cluster.color_loop_set(
-                    update_flags=Color.ColorLoopUpdateFlags.Action,
-                    action=Color.ColorLoopAction.Deactivate,
-                    direction=Color.ColorLoopDirection.Decrement,
-                    time=0,
-                    start_hue=0,
-                )
+                result = await self._async_stop_color_loop()
                 t_log["color_loop_set"] = result
                 self._effect = EFFECT_OFF
 
@@ -890,6 +918,23 @@ class Light(BaseSharedLight, ZclPlatformEntity):
         profile_device_types=LIGHT_PROFILE_DEVICE_TYPES,
         feature_priority=(PlatformFeatureGroup.LIGHT_OR_SWITCH_OR_SHADE, 0),
     )
+
+    @property
+    def group_effects(self) -> Collection[str]:
+        """Return device-specific effects this light can provide to a group."""
+        return ()
+
+    def group_effect_command(
+        self,
+        effect: str,
+        *,
+        transition: float | None = None,
+        brightness: int | None = None,
+        color_temp: int | None = None,
+        xy_color: tuple[float, float] | None = None,
+    ) -> GroupEffectCommand | None:
+        """Return a multicast-capable command for an integration-specific effect."""
+        return None
 
     _server_cluster_config = {
         OnOff.cluster_id: ClusterConfig(
@@ -1362,6 +1407,7 @@ class LightGroup(BaseSharedLight, GroupEntity):
         """Initialize a light group."""
         super().__init__(group)
 
+        self._command_lock = asyncio.Lock()
         self._on_off_cluster = group.zigpy_group.endpoint[OnOff.cluster_id]
         self._level_cluster = group.zigpy_group.endpoint[LevelControl.cluster_id]
         self._color_cluster = group.zigpy_group.endpoint[Color.cluster_id]
@@ -1438,30 +1484,148 @@ class LightGroup(BaseSharedLight, GroupEntity):
         if self._debounced_member_refresh:
             self._debounced_member_refresh.async_cancel()
 
+    async def _async_send_group_effect(
+        self,
+        effect: str,
+        *,
+        transition: float | None = None,
+        brightness: int | None = None,
+        color_temp: int | None = None,
+        xy_color: tuple[float, float] | None = None,
+    ) -> bool:
+        """Send one command when all receivers can safely use the same payload."""
+        members = [
+            (light, request)
+            for light in self.group.get_platform_entities(self.PLATFORM)
+            if isinstance(light, Light)
+            and (
+                request := light.group_effect_command(
+                    effect,
+                    transition=transition,
+                    brightness=brightness,
+                    color_temp=color_temp,
+                    xy_color=xy_color,
+                )
+            )
+            is not None
+        ]
+        if not members:
+            return False
+
+        # The standard loop has its own stop command. Let the member's
+        # normal light implementation handle it before sending a new effect.
+        if effect != EFFECT_OFF:
+            for light, _ in members:
+                if light.available and light.effect == EFFECT_COLORLOOP:
+                    response = await light._async_stop_color_loop()
+                    if response[1] != Status.SUCCESS:
+                        raise ZHAException(
+                            f"Color loop deactivation failed: {response[1]}"
+                        )
+
+        first = members[0][1]
+        endpoints = {(light.device.ieee, light.endpoint.id) for light, _ in members}
+        common_command = all(
+            type(request.cluster) is type(first.cluster)
+            and request.command_id == first.command_id
+            and request.payload == first.payload
+            for _, request in members
+        )
+        known_receivers = all(
+            first.cluster.cluster_id not in endpoint.in_clusters
+            or identity in endpoints
+            for identity, endpoint in self.group.zigpy_group.members.items()
+        )
+        if common_command and known_receivers:
+            group_cluster = type(first.cluster)(self.group.endpoint, is_server=True)
+            await group_cluster.command(
+                first.command_id,
+                disable_default_response=True,
+                expect_reply=False,
+                **first.payload,
+            )
+            return True
+
+        responses = await asyncio.gather(
+            *(
+                request.cluster.command(request.command_id, **request.payload)
+                for light, request in members
+                if light.available
+            ),
+            return_exceptions=True,
+        )
+        for response in responses:
+            if isinstance(response, BaseException):
+                raise response
+            if response[1] != Status.SUCCESS:
+                raise ZHAException(f"Group effect command failed: {response[1]}")
+        return True
+
+    def _schedule_member_refresh(self) -> None:
+        if not self.is_transitioning and self._debounced_member_refresh:
+            self._debounced_member_refresh.async_schedule_call()
+
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the entity on."""
-        # "off with transition" and "off brightness" will get overridden when
-        # turning on the group, but they are needed for setting the assumed
-        # member state correctly, so save them here
-        off_brightness = self._off_brightness if self._off_with_transition else None
-        await super().async_turn_on(**kwargs)
-        if self._zha_config_group_members_assume_state:
-            self._make_members_assume_group_state(
-                state=True, off_brightness=off_brightness, **kwargs
-            )
-        if self.is_transitioning:  # when transitioning, state is refreshed at the end
-            return
-        if self._debounced_member_refresh:
+        try:
+            async with self._command_lock:
+                handled = await self._async_apply_group_effect(kwargs)
+                if not handled:
+                    # Save the previous off brightness before turning on the group.
+                    off_brightness = (
+                        self._off_brightness if self._off_with_transition else None
+                    )
+                    await super().async_turn_on(**kwargs)
+                    if self._zha_config_group_members_assume_state:
+                        self._make_members_assume_group_state(
+                            state=True, off_brightness=off_brightness, **kwargs
+                        )
+        except Exception:
+            # Some members may have applied a command before another failed.
+            self._schedule_member_refresh()
+            raise
+
+        if handled:
+            self._schedule_member_refresh()
+        elif not self.is_transitioning and self._debounced_member_refresh:
             await self._debounced_member_refresh.async_call()
+
+    async def _async_apply_group_effect(self, kwargs: dict[str, Any]) -> bool:
+        effect = kwargs.get(ATTR_EFFECT)
+        if effect not in (None, EFFECT_OFF, EFFECT_COLORLOOP):
+            handled = await self._async_send_group_effect(
+                effect,
+                transition=kwargs.get(ATTR_TRANSITION),
+                brightness=kwargs.get(ATTR_BRIGHTNESS),
+                color_temp=kwargs.get(ATTR_COLOR_TEMP),
+                xy_color=kwargs.get(ATTR_XY_COLOR),
+            )
+            if not handled:
+                raise ZHAException(f"Unsupported group effect: {effect}")
+            return True
+
+        if effect == EFFECT_OFF or (
+            (
+                effect == EFFECT_COLORLOOP
+                or kwargs.get(ATTR_COLOR_TEMP) is not None
+                or kwargs.get(ATTR_XY_COLOR) is not None
+            )
+            and any(
+                light.effect in light.group_effects
+                for light in self.group.get_platform_entities(self.PLATFORM)
+                if isinstance(light, Light)
+            )
+        ):
+            await self._async_send_group_effect(EFFECT_OFF)
+        return False
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """Turn the entity off."""
-        await super().async_turn_off(**kwargs)
-        if self._zha_config_group_members_assume_state:
-            self._make_members_assume_group_state(state=False, **kwargs)
-        if self.is_transitioning:
-            return
-        if self._debounced_member_refresh:
+        async with self._command_lock:
+            await super().async_turn_off(**kwargs)
+            if self._zha_config_group_members_assume_state:
+                self._make_members_assume_group_state(state=False, **kwargs)
+        if not self.is_transitioning and self._debounced_member_refresh:
             await self._debounced_member_refresh.async_call()
 
     def on_members_changed(self) -> None:
@@ -1509,17 +1673,23 @@ class LightGroup(BaseSharedLight, GroupEntity):
             states, ATTR_MAX_MIREDS, default=500, reduce=max
         )
 
-        self._effect_list = None
-        all_effect_lists = list(find_state_attributes(states, ATTR_EFFECT_LIST))
-        if all_effect_lists:
-            # Merge all effects from all effect_lists with a union merge.
-            self._effect_list = list(set().union(*all_effect_lists))
+        group_effects = {EFFECT_OFF, EFFECT_COLORLOOP}
+        group_effects.update(
+            effect
+            for entity in platform_entities
+            if isinstance(entity, Light)
+            for effect in entity.group_effects
+        )
+        member_effects = set().union(*find_state_attributes(states, ATTR_EFFECT_LIST))
+        self._effect_list = sorted(member_effects & group_effects) or None
 
         self._effect = EFFECT_OFF
-        all_effects = list(find_state_attributes(on_states, ATTR_EFFECT))
-        if all_effects:
-            # Report the most common effect.
-            effects_count = Counter(itertools.chain(all_effects))
+        effects_count = Counter(
+            effect
+            for effect in find_state_attributes(on_states, ATTR_EFFECT)
+            if effect in group_effects
+        )
+        if effects_count:
             self._effect = effects_count.most_common(1)[0][0]
 
         supported_color_modes = {ColorMode.ONOFF}
@@ -1566,6 +1736,8 @@ class LightGroup(BaseSharedLight, GroupEntity):
             | LightEntityFeature.FLASH
             | LightEntityFeature.TRANSITION
         )
+        if not self._effect_list or self._effect_list == [EFFECT_OFF]:
+            self._supported_features &= ~LightEntityFeature.EFFECT
         self.maybe_emit_state_changed_event()
 
     async def _force_member_updates(self) -> None:
