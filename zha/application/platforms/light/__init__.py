@@ -53,6 +53,7 @@ from zha.application.platforms.light.const import (
     ATTR_COLOR_TEMP,
     ATTR_EFFECT,
     ATTR_EFFECT_LIST,
+    ATTR_FLASH,
     ATTR_MAX_MIREDS,
     ATTR_MIN_MIREDS,
     ATTR_SUPPORTED_COLOR_MODES,
@@ -1492,13 +1493,18 @@ class LightGroup(BaseSharedLight, GroupEntity):
         brightness: int | None = None,
         color_temp: int | None = None,
         xy_color: tuple[float, float] | None = None,
+        flash: FlashMode | None = None,
     ) -> bool:
         """Send one command when all receivers can safely use the same payload."""
-        members = [
-            (light, request)
+        lights = [
+            light
             for light in self.group.get_platform_entities(self.PLATFORM)
             if isinstance(light, Light)
-            and (
+        ]
+        requests = {
+            light: request
+            for light in lights
+            if (
                 request := light.group_effect_command(
                     effect,
                     transition=transition,
@@ -1508,14 +1514,14 @@ class LightGroup(BaseSharedLight, GroupEntity):
                 )
             )
             is not None
-        ]
-        if not members:
+        }
+        if not requests:
             return False
 
         # The standard loop has its own stop command. Let the member's
         # normal light implementation handle it before sending a new effect.
         if effect != EFFECT_OFF:
-            for light, _ in members:
+            for light in requests:
                 if light.available and light.effect == EFFECT_COLORLOOP:
                     response = await light._async_stop_color_loop()
                     if response[1] != Status.SUCCESS:
@@ -1523,13 +1529,13 @@ class LightGroup(BaseSharedLight, GroupEntity):
                             f"Color loop deactivation failed: {response[1]}"
                         )
 
-        first = members[0][1]
-        endpoints = {(light.device.ieee, light.endpoint.id) for light, _ in members}
+        first = next(iter(requests.values()))
+        endpoints = {(light.device.ieee, light.endpoint.id) for light in requests}
         common_command = all(
             type(request.cluster) is type(first.cluster)
             and request.command_id == first.command_id
             and request.payload == first.payload
-            for _, request in members
+            for request in requests.values()
         )
         known_receivers = all(
             first.cluster.cluster_id not in endpoint.in_clusters
@@ -1544,21 +1550,37 @@ class LightGroup(BaseSharedLight, GroupEntity):
                 expect_reply=False,
                 **first.payload,
             )
-            return True
+        else:
+            responses = await asyncio.gather(
+                *(
+                    request.cluster.command(request.command_id, **request.payload)
+                    for light, request in requests.items()
+                    if light.available
+                ),
+                return_exceptions=True,
+            )
+            for response in responses:
+                if isinstance(response, BaseException):
+                    raise response
+                if response[1] != Status.SUCCESS:
+                    raise ZHAException(f"Group effect command failed: {response[1]}")
 
-        responses = await asyncio.gather(
-            *(
-                request.cluster.command(request.command_id, **request.payload)
-                for light, request in members
-                if light.available
-            ),
-            return_exceptions=True,
-        )
-        for response in responses:
-            if isinstance(response, BaseException):
-                raise response
-            if response[1] != Status.SUCCESS:
-                raise ZHAException(f"Group effect command failed: {response[1]}")
+        if effect != EFFECT_OFF:
+            # A standard group command could interrupt the effect. Apply the
+            # remaining light options only to members that did not start it.
+            await asyncio.gather(
+                *(
+                    light.async_turn_on(
+                        transition=transition,
+                        brightness=brightness,
+                        color_temp=color_temp,
+                        xy_color=xy_color,
+                        flash=flash,
+                    )
+                    for light in lights
+                    if light not in requests and light.available
+                )
+            )
         return True
 
     def _schedule_member_refresh(self) -> None:
@@ -1599,6 +1621,7 @@ class LightGroup(BaseSharedLight, GroupEntity):
                 brightness=kwargs.get(ATTR_BRIGHTNESS),
                 color_temp=kwargs.get(ATTR_COLOR_TEMP),
                 xy_color=kwargs.get(ATTR_XY_COLOR),
+                flash=kwargs.get(ATTR_FLASH),
             )
             if not handled:
                 raise ZHAException(f"Unsupported group effect: {effect}")

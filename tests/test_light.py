@@ -2735,6 +2735,11 @@ async def test_group_effect_transport(zha_gateway: Gateway, second_member: str) 
         patch.object(light2, "async_update", side_effect=refresh) as refresh2,
         patch.object(cluster1, "command", new_callable=AsyncMock) as unicast,
         patch.object(
+            cluster2,
+            "move_to_level_with_on_off",
+            new=AsyncMock(return_value=[0, zcl_f.Status.SUCCESS]),
+        ) as ordinary_level,
+        patch.object(
             group.endpoint, "request", new=AsyncMock(side_effect=send_multicast)
         ) as multicast,
         patch.object(
@@ -2757,9 +2762,9 @@ async def test_group_effect_transport(zha_gateway: Gateway, second_member: str) 
         ]
         if second_member == "rejected":
             with pytest.raises(ZHAException, match="INVALID_FIELD"):
-                await group_light.async_turn_on(effect="vendor_effect")
+                await group_light.async_turn_on(effect="vendor_effect", brightness=70)
         else:
-            await group_light.async_turn_on(effect="vendor_effect")
+            await group_light.async_turn_on(effect="vendor_effect", brightness=70)
         await zha_gateway.async_block_till_done()
 
     if second_member in ("compatible", "no_cluster"):
@@ -2773,6 +2778,12 @@ async def test_group_effect_transport(zha_gateway: Gateway, second_member: str) 
     else:
         multicast.assert_not_awaited()
         unicast.assert_awaited_once_with(cmd, **payload)
+
+    if second_member in ("no_cluster", "unknown"):
+        ordinary_level.assert_awaited_once()
+        assert ordinary_level.await_args.kwargs["level"] == 70
+    else:
+        ordinary_level.assert_not_awaited()
 
     refresh1.assert_awaited_once()
     refresh2.assert_awaited_once()
